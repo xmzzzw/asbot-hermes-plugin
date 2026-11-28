@@ -1,6 +1,6 @@
 """Native Hermes plugin. No identity or credential is accepted as a tool argument."""
 import json
-from .bridge import Bridge, BridgeError, append_media, bind_inbound, remember_media, trusted_identity
+from .bridge import Bridge, BridgeError, append_media, bind_inbound, remember_media, trusted_identity, inbound_activity
 
 
 def register(ctx):
@@ -59,7 +59,8 @@ def register(ctx):
         # task later sends through its independently factory-bound public adapter.
         result=fastlane.accept(source,message_id,session_key,platform,text)
         if result is not None:return result
-        return bind_admission(config_path, profile, source, message_id, session_key, platform)
+        return bind_admission(config_path, profile, source, message_id, session_key, platform,
+                              assert_active=fastlane.invocation_guard())
 
     ctx.register_hook("post_gateway_admission", official_admitted if mode == "official" else admitted)
 
@@ -74,7 +75,8 @@ def register(ctx):
     def invoke(capability, args):
         try:
             identity = trusted_identity(profile)
-            result = Bridge.from_file(config_path).invoke(identity, capability, args)
+            result = Bridge.from_file(config_path).invoke(identity, capability, args,
+                **({"on_maintenance": lambda: fastlane.wait_notice(identity), "assert_active": inbound_activity(identity)} if mode == "official" else {}))
             remember_media(identity, result)
             if mode == "official" and capability == "screenshot.capture":
                 result = capture_status(result)
@@ -90,7 +92,9 @@ def register(ctx):
 
     def knowledge(args, **_context):
         try:
-            return json.dumps(lookup(Bridge.from_file(config_path),trusted_identity(profile),args),ensure_ascii=False)
+            identity = trusted_identity(profile)
+            return json.dumps(lookup(Bridge.from_file(config_path),identity,args,
+                on_maintenance=lambda: fastlane.wait_notice(identity),assert_active=inbound_activity(identity)),ensure_ascii=False)
         except BridgeError as error:
             return json.dumps(safe_error(error.code),ensure_ascii=False)
         except Exception:
