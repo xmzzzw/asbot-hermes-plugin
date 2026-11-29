@@ -63,12 +63,15 @@ def device(bridge, profile=None):
     return bridge.principal(identity)["bearer_token"]
 
 
-def lookup(bridge,identity,args):
+def lookup(bridge,identity,args,*,on_maintenance=None,assert_active=None):
     if not isinstance(args,dict) or len(args)!=1 or set(args)-{"query","shortcut"}:
         raise BridgeError("INVALID_INPUT")
     token=bridge.principal(identity)["bearer_token"]
     try:
-        _,result=bridge.transport.request("POST","/api/v1/knowledge/search",token,args,timeout=5)
+        import hashlib
+        key=hashlib.sha256(json.dumps([identity.__dict__,"knowledge",args],sort_keys=True).encode()).hexdigest()
+        _,result=bridge.request_waiting(identity,"POST","/api/v1/knowledge/search",token,args,
+                                        wait_key=key,on_maintenance=on_maintenance,assert_active=assert_active,timeout=5)
         bridge.principal(identity,token)
         return result
     finally:

@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import time
 
-from .bridge import Bridge, BridgeError, Identity, bind_inbound, private_file, validate_png
+from .bridge import Bridge, BridgeError, Identity, bind_inbound, private_file, validate_png, MAINTENANCE_MESSAGE, MAINTENANCE_SECONDS, PreAdmissionCancelled
 from .deliveries import Deliveries
 from .managed import monitor, admission
 
@@ -117,6 +117,42 @@ class FastLane:
         if self.loop is not None and not self.loop.is_closed():
             for task in tuple(self.tasks):self.loop.call_soon_threadsafe(task.cancel)
 
+    def invocation_guard(self):
+        # Capture the admitted transport generation; a replacement connection
+        # cannot revive a tool admitted by the previous plugin/adapter.
+        adapter, epoch = self.adapter, self.epoch
+        def active():
+            self._same_profile()
+            if self.closed or adapter is None or self.epoch != epoch or self.adapter is not adapter:
+                raise BridgeError('PLATFORM_GENERATION_CHANGED')
+            if not bool(adapter.is_connected):
+                raise BridgeError('PLATFORM_DISCONNECTED')
+        return active
+
+    def wait_notice(self, entry):
+        """Use only this profile's retained public adapter for an admitted wait."""
+        adapter, epoch, loop = self.adapter, self.epoch, self.loop
+        if loop is None or loop.is_closed() or adapter is None or self.closed:
+            return
+        async def send():
+            try:
+                bridge = Bridge.from_file(self.config_path)
+                job = {'identity': entry, 'bridge': bridge, 'adapter': adapter, 'epoch': epoch}
+                self._notice_active(job)
+                await asyncio.wait_for(adapter.send(chat_id=entry.chat_id, content=MAINTENANCE_MESSAGE), NOTICE_SECONDS)
+            except Exception:
+                pass  # one attempt; retain original result/delivery semantics
+        def schedule():
+            if self.closed or self.epoch != epoch or self.adapter is not adapter:
+                return
+            coro = send()
+            try:
+                task = self.ctx.spawn_task(coro, name='asbot-maintenance-notice')
+                self.tasks.add(task); task.add_done_callback(self.tasks.discard)
+            except Exception:
+                coro.close()
+        loop.call_soon_threadsafe(schedule)
+
     def capability(self):
         return {'commands':'ZERO_MODEL_AFTER_ADMISSION','adapter':self.pending if not self.closed else 'UNLOADED',
                 'repeatedInbound':'HERMES_OWNED_NOT_GUARANTEED','busyBypass':'UNSUPPORTED','qualified':False}
@@ -187,10 +223,15 @@ class FastLane:
     async def _help(self,bridge,item,adapter,epoch):
         # GET-only work stays outside the admission hook. The fixed authenticated
         # API already filters this catalog to the person's permitted templates.
-        job={'identity':item,'bridge':bridge,'adapter':adapter,'epoch':epoch,'cancelled':False}
+        job={'identity':item,'bridge':bridge,'adapter':adapter,'epoch':epoch,'cancelled':False,'deadline':time.monotonic()+15}
+        def maintenance():
+            if not job.get('maintenance_budget'):
+                job['maintenance_budget']=True
+                job['deadline']+=MAINTENANCE_SECONDS
+            self.wait_notice(item)
         def read():
             try:
-                catalog=bridge.service_get(item,'screenshot-templates')
+                catalog=bridge.service_get(item,'screenshot-templates',on_maintenance=maintenance,assert_active=lambda:self._active(job))
                 rows=catalog.get('templates')
                 if not isinstance(rows,list):raise BridgeError('INVALID_API_RESPONSE')
                 lines=[];seen=set()
@@ -210,7 +251,14 @@ class FastLane:
         future=asyncio.get_running_loop().run_in_executor(None,copy_context().run,read)
         future.add_done_callback(lambda done:None if done.cancelled() else done.exception())
         try:
-            text=await asyncio.wait_for(asyncio.shield(future),15)
+            while True:
+                try:
+                    text=await asyncio.wait_for(asyncio.shield(future),min(.25,self._remaining(job)))
+                    break
+                except TimeoutError:
+                    if future.done():
+                        text=future.result();break
+                    self._remaining(job)
             self._active(job)
             await asyncio.wait_for(adapter.send(chat_id=item.chat_id,content=text),15)
         except asyncio.CancelledError:raise
@@ -290,25 +338,39 @@ class FastLane:
         job['deliveries'].update(job['key'],'capturing',physical_pending=1)
         def owned_work():
             self._active(job)  # an executor-queued call may start after unload
-            return call()
+            try:return call()
+            except PreAdmissionCancelled as error:return error
         try:future=asyncio.get_running_loop().run_in_executor(None,copy_context().run,owned_work)
         except Exception:
             job['deliveries'].update(job['key'],'unknown',physical_pending=0,error='EXECUTOR_UNAVAILABLE')
             raise
         job['physical']=future
         future.add_done_callback(lambda done:self._physical_done(job,done))
-        return await asyncio.wait_for(asyncio.shield(future),self._remaining(job))
+        def result(value):
+            if isinstance(value,PreAdmissionCancelled):raise value
+            return value
+        while True:
+            try:
+                return result(await asyncio.wait_for(asyncio.shield(future), min(.25, self._remaining(job))))
+            except TimeoutError:
+                if future.done():
+                    return result(future.result())
+                self._remaining(job)  # dynamic deadline can include one maintenance budget
+
 
     def _physical_done(self,job,future):
         # Retrieving an exception also prevents an abandoned Future warning.
-        try:future.exception()
-        except BaseException:pass
+        try:
+            error=future.exception()
+            if error is None and isinstance(future.result(),PreAdmissionCancelled):error=future.result()
+        except BaseException:error=None
+        if isinstance(error,PreAdmissionCancelled):job['not_accepted']=True
         if job['physical'] is not future:return  # never clear a newer physical lease
         job['physical']=None
-        state='unknown' if self.closed or job['cancelled'] or job['ended'] else 'capturing'
+        state='failed' if job.get('not_accepted') else 'unknown' if self.closed or job['cancelled'] or job['ended'] else 'capturing'
         try:
             job['deliveries'].update(job['key'],state,physical_pending=0,
-                                     error='PHYSICAL_WORK_ENDED' if state=='unknown' else None)
+                                     error='REQUEST_CANCELLED_BEFORE_ACCEPTANCE' if state=='failed' else 'PHYSICAL_WORK_ENDED' if state=='unknown' else None)
         except Exception:pass  # preserve the existing lease/evidence on local I/O failure
         if job['ended']:self.jobs.pop(job['key'],None)
 
@@ -334,7 +396,13 @@ class FastLane:
             bridge.wait_seconds=min(180,max(0,(self._remaining(job)-SEND_SECONDS)/2))
             await self._physical(job,lambda:bridge.authorize_delivery(entry,token))
             job['started']=True
-            result=await self._physical(job,lambda:bridge.invoke(entry,'screenshot.capture',{'shortcut':job['shortcut']}))
+            def maintenance():
+                # Reserve maintenance time separately from queue/capture/send.
+                if not job.get('maintenance_budget'):
+                    job['maintenance_budget'] = True
+                    job['deadline'] += MAINTENANCE_SECONDS
+                self.wait_notice(entry)
+            result=await self._physical(job,lambda:bridge.invoke(entry,'screenshot.capture',{'shortcut':job['shortcut']},on_maintenance=maintenance,assert_active=lambda:self._active(job)))
             self._active(job)
             if not result.get('ok') or not result.get('image') or result.get('duplicate'):
                 raise BridgeError('CAPTURE_NOT_DELIVERABLE')
@@ -354,10 +422,10 @@ class FastLane:
                 await self._notify_failure(job,'SEND_OUTCOME_UNKNOWN')
         except (asyncio.CancelledError,TimeoutError):
             job['cancelled']=True
-            deliveries.update(key,'unknown',error='COMMAND_CANCELLED_OR_TIMED_OUT')
+            deliveries.update(key,'failed' if job.get('not_accepted') else 'unknown',error='COMMAND_CANCELLED_OR_TIMED_OUT')
             if asyncio.current_task().cancelling():raise
             await self._notify_failure(job,'COMMAND_CANCELLED_OR_TIMED_OUT')
         except Exception as error:
             code=error.code if isinstance(error,BridgeError) else 'COMMAND_FAILED'
-            deliveries.update(key,'unknown' if job['started'] or job['sending'] or job['physical'] is not None else 'failed',error=code)
+            deliveries.update(key,'failed' if job.get('not_accepted') or isinstance(error,PreAdmissionCancelled) else 'unknown' if job['started'] or job['sending'] or job['physical'] is not None else 'failed',error=code)
             await self._notify_failure(job,code)

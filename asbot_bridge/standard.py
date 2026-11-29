@@ -7,7 +7,7 @@ import re
 from .bridge import Bridge, Identity, bind_inbound
 
 
-def bind_admission(config_path, profile, source, message_id, session_key, platform):
+def bind_admission(config_path, profile, source, message_id, session_key, platform, *, assert_active=None):
     """Bind only a fully admitted, local-allowlisted DM; return no flow directive.
 
     The public hook supplies the transport message id omitted from Weixin's
@@ -30,7 +30,7 @@ def bind_admission(config_path, profile, source, message_id, session_key, platfo
     except Exception:
         # Local check only; unbound later tools fail closed in trusted_identity().
         return None
-    bind_inbound(profile, platform, source, message_id, session_key)
+    bind_inbound(profile, platform, source, message_id, session_key, assert_active=assert_active)
     return None
 
 

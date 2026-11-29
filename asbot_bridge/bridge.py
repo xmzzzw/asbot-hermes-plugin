@@ -28,10 +28,28 @@ KINDS = ("今天", "明天", "本周", "本月", "下一个")
 _INBOUND = ContextVar("ASBOT_AUTHENTICATED_INBOUND", default=None)
 
 
+MAINTENANCE_SECONDS = 600
+MAINTENANCE_MESSAGE = "服务维护中，请稍候，恢复后会自动继续处理并返回结果。无需重复发送。"
+
+
 class BridgeError(Exception):
     def __init__(self, code, message="Request could not be completed; no automatic resubmission."):
         self.code, self.message = code, message
         super().__init__(code)
+
+
+class PreAdmissionCancelled(BridgeError):
+    """No network attempt is active and every prior attempt was rejected."""
+    def __init__(self):
+        super().__init__("REQUEST_CANCELLED_BEFORE_ACCEPTANCE", "请求在接单前已取消，未提交业务。")
+
+
+class MaintenanceRejected(BridgeError):
+    """Only Transport constructs this after checking the explicit no-acceptance wire marker."""
+    def __init__(self):
+        super().__init__("SERVICE_MAINTENANCE", MAINTENANCE_MESSAGE)
+        self.accepted = False
+        self.retry_after_seconds = 2
 
 
 def capture_error(operation):
@@ -49,7 +67,7 @@ class Identity:
     message_id: str
 
 
-def bind_inbound(plugin_profile, platform, source, message_id, session_key):
+def bind_inbound(plugin_profile, platform, source, message_id, session_key, *, assert_active=None):
     """Capture admitted platform metadata in the caller's task; no model text is parsed."""
     _INBOUND.set(None)
     if (platform != "weixin" or not isinstance(source, dict) or not isinstance(message_id, str)
@@ -58,7 +76,7 @@ def bind_inbound(plugin_profile, platform, source, message_id, session_key):
         return
     # The per-message dict is shared by copied tool-thread contexts; no global media list.
     _INBOUND.set({"identity": (plugin_profile, platform, source.get("user_id"), source.get("chat_id"), message_id, session_key),
-                  "media": []})
+                  "media": [], "assert_active": assert_active})
 
 
 def trusted_identity(plugin_profile: str) -> Identity:
@@ -91,6 +109,17 @@ def trusted_identity(plugin_profile: str) -> Identity:
     if any(not field or len(field) > 512 or any(ord(c) < 32 for c in field) for field in fields):
         raise BridgeError("TRUSTED_CONTEXT_REQUIRED")
     return Identity(profile, "weixin", *fields)
+
+
+def inbound_activity(identity):
+    receipt = _INBOUND.get()
+    if (not receipt or receipt["identity"][:5] != (identity.profile, identity.platform,
+            identity.user_id, identity.chat_id, identity.message_id)):
+        raise BridgeError("ADMITTED_MESSAGE_REQUIRED")
+    guard = receipt.get("assert_active")
+    if not callable(guard):
+        raise BridgeError("PLATFORM_GENERATION_REQUIRED")
+    return guard
 
 
 def remember_media(identity, result):
@@ -266,6 +295,9 @@ class Transport:
             try:
                 if self.connection is None:
                     self.connection = http.client.HTTPSConnection(self.hostname, 443, timeout=timeout, context=self.context)
+                self.connection.timeout = timeout
+                if getattr(self.connection, "sock", None) is not None:
+                    self.connection.sock.settimeout(timeout)
                 # HTTPSConnection does not use ambient proxy variables or follow redirects.
                 self.connection.request(method, path, body=data, headers=headers)
                 response = self.connection.getresponse()
@@ -275,6 +307,19 @@ class Transport:
                             raise BridgeError("INVALID_CATALOG_REVISION")
                         return 304, None
                     if not 200 <= response.status < 300:
+                        # A bare 503 can follow accepted work and is never replayed.
+                        # Trust only this bounded, explicit pre-admission contract.
+                        if (response.status == 503 and not png and
+                                response.headers.get_content_type() in ("application/json", "application/problem+json")):
+                            raw = response.read(4097)
+                            if len(raw) <= 4096:
+                                try: problem = json.loads(raw)
+                                except (ValueError, UnicodeError): problem = None
+                                marker = problem if isinstance(problem, dict) else None
+                                if (isinstance(marker, dict) and marker.get("code") == "SERVICE_MAINTENANCE"
+                                        and marker.get("accepted") is False and type(marker.get("retryAfterSeconds")) is int
+                                        and marker["retryAfterSeconds"] == 2):
+                                    raise MaintenanceRejected()
                         raise BridgeError("HTTP_" + str(response.status))
                     maximum = MAX_PNG if png else MAX_JSON
                     body = response.read(maximum + 1)
@@ -498,11 +543,13 @@ class Bridge:
             return [self.config["account_id"], self.config["installation_id"]]
         return [hashlib.sha256(principal["bearer_token"].encode()).hexdigest()]
 
-    def service_get(self, identity, endpoint):
+    def service_get(self, identity, endpoint, *, on_maintenance=None, assert_active=None):
         if endpoint not in ("me", "screenshot-templates"):
             raise BridgeError("INVALID_API_PATH")
         principal = self.principal(identity)
-        status, result = self.transport.request("GET", "/api/v1/" + endpoint, principal["bearer_token"])
+        key = hashlib.sha256(json.dumps([identity.__dict__, endpoint], sort_keys=True).encode()).hexdigest()
+        status, result = self.request_waiting(identity, "GET", "/api/v1/" + endpoint, principal["bearer_token"],
+                                              wait_key=key, on_maintenance=on_maintenance, assert_active=assert_active)
         self.principal(identity, principal["bearer_token"])
         if status != 200 or not isinstance(result, dict):
             raise BridgeError("INVALID_API_RESPONSE")
@@ -516,7 +563,7 @@ class Bridge:
                 raise BridgeError("EXTERNAL_ACCESS_DISABLED")
         return principal
 
-    def invoke(self, identity, capability, args):
+    def invoke(self, identity, capability, args, *, on_maintenance=None, assert_active=None):
         principal = self.principal(identity)  # Re-read config on every Hermes invocation/revocation.
         normalized = normalize(capability, args)
         key_fields = [identity.profile, identity.platform, identity.user_id,
@@ -527,7 +574,7 @@ class Bridge:
         key = hashlib.sha256(json.dumps(key_fields, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         try:
             with self.ledger.call_lock(key):
-                return self._invoke(key, identity, principal, capability, normalized)
+                return self._invoke(key, identity, principal, capability, normalized, on_maintenance, assert_active)
         finally:
             self.close_transport()
 
@@ -571,7 +618,46 @@ class Bridge:
         except (BridgeError, OSError):
             return False
 
-    def _invoke(self, key, identity, principal, capability, normalized):
+    def request_waiting(self, identity, method, path, token, payload=None, *, wait_key, on_maintenance=None, assert_active=None, **options):
+        """Retry solely proven rejection, with one durable budget and notice per request.
+
+        Unknown submissions still escape to the existing GET-only reconciliation.
+        This maintenance budget never consumes or renews capture/result polling.
+        """
+        def active():
+            if callable(assert_active):
+                try: assert_active()
+                except Exception: raise PreAdmissionCancelled() from None
+        deadline = None
+        while True:
+            active()  # no accepted/unknown attempt can reach this point
+            self.principal(identity, token)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BridgeError("MAINTENANCE_TIMEOUT", "维护等待已达上限，本次请求未接单。请稍后重新发起。")
+                options["timeout"] = min(options.get("timeout", 20), remaining)
+            try:
+                return self.transport.request(method, path, token, payload, **options)
+            except MaintenanceRejected:
+                active()  # a closed owner cannot wait and submit after recovery
+                if deadline is None:
+                    now = time.time()
+                    with self.ledger.connect() as db:
+                        db.execute("CREATE TABLE IF NOT EXISTS maintenance_waits(key TEXT PRIMARY KEY,expires REAL NOT NULL,notice INTEGER NOT NULL)")
+                        db.execute("INSERT OR IGNORE INTO maintenance_waits VALUES(?,?,0)", (wait_key, now + MAINTENANCE_SECONDS))
+                        expires, notice = db.execute("SELECT expires,notice FROM maintenance_waits WHERE key=?", (wait_key,)).fetchone()
+                        db.execute("UPDATE maintenance_waits SET notice=1 WHERE key=?", (wait_key,))
+                    deadline = time.monotonic() + max(0, min(MAINTENANCE_SECONDS, expires - now))
+                    if not notice and callable(on_maintenance):
+                        try: on_maintenance()
+                        except Exception: pass  # a failed notice never triggers replay or blocks the result
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise BridgeError("MAINTENANCE_TIMEOUT", "维护等待已达上限，本次请求未接单。请稍后重新发起。")
+                time.sleep(min(2, remaining))
+
+    def _invoke(self, key, identity, principal, capability, normalized, on_maintenance=None, assert_active=None):
         row, fresh = self.ledger.begin(key, capability)
         if not fresh:
             if row["state"] == "succeeded":
@@ -607,9 +693,11 @@ class Bridge:
             self.ledger.update(key, "failed")
             raise
         try:
-            # Durable submitting state BEFORE network write. Exactly one POST, never automatic retry.
-            status, body = self.transport.request("POST", "/api/v1/capabilities/" + capability + ":invoke",
+            # Durable submitting state BEFORE network write. Only an explicit
+            # no-acceptance maintenance rejection can repeat this same POST.
+            status, body = self.request_waiting(identity, "POST", "/api/v1/capabilities/" + capability + ":invoke",
                                                   principal["bearer_token"], {"version": "1", "input": normalized},
+                                                  wait_key=key, on_maintenance=on_maintenance, assert_active=assert_active,
                                                   **({"idempotency_key": key} if self.config.get("external_access") is True else {}))
             if capability == "economic.query":
                 if status != 200 or body.get("capabilityId") != capability or "result" not in body:
@@ -623,7 +711,10 @@ class Bridge:
                 raise BridgeError("INVALID_API_RESPONSE")
             self.ledger.update(key, "pending", operation=operation)
         except BridgeError as error:
-            if error.code in ("HTTP_400", "HTTP_401", "HTTP_403", "HTTP_404", "HTTP_405", "HTTP_413", "HTTP_415", "HTTP_422", "HTTP_429"):
+            if isinstance(error, PreAdmissionCancelled):
+                self.ledger.update(key, "failed")
+                raise
+            if error.code in ("MAINTENANCE_TIMEOUT", "PRINCIPAL_FORBIDDEN", "LOCAL_AUTHORIZATION_CHANGED", "HTTP_400", "HTTP_401", "HTTP_403", "HTTP_404", "HTTP_405", "HTTP_413", "HTTP_415", "HTTP_422", "HTTP_429"):
                 self.ledger.update(key, "failed")
                 raise
             # Any lost/invalid response may follow accepted execution. Fail closed and keep slot.
